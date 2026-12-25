@@ -1,15 +1,22 @@
 version: 2
 updates:
   # Keep the GitHub Actions used in workflows up to date. Dependabot opens a weekly
-  # PR (grouped into one) bumping the pinned action SHAs (and the `# vX.Y.Z` hint);
-  # the required Lint check runs on it and the repo owner merges it.
+  # PR (minor and patch bumps grouped into one) bumping the pinned action SHAs (and
+  # the `# vX.Y.Z` hint); dependabot-automerge.yml merges it once the required Lint
+  # check passes. A major bump gets its own PR and waits for the repo owner.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    # Only releases at least 14 days old, so that a malicious one can be found first.
+    cooldown:
+      default-days: 14
     groups:
       actions:
         patterns:
           - "*"
+        update-types:
+          - minor
+          - patch
     commit-message:
       prefix: ci
