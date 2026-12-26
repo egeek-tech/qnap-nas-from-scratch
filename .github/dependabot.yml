@@ -2,7 +2,8 @@ version: 2
 updates:
   # Keep the GitHub Actions used in workflows up to date. Dependabot opens a weekly
   # PR (minor and patch bumps grouped into one) bumping the pinned action SHAs (and
-  # the `# vX.Y.Z` hint); dependabot-automerge.yml merges it after Lint has passed.
+  # the `# vX.Y.Z` hint); dependabot-automerge.yml merges it 6 days after Lint
+  # has passed.
   # A PR that updates an action of the release workflow waits for the repo owner. So
   # does a major bump, which gets its own PR.
   - package-ecosystem: github-actions

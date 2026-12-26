@@ -1,14 +1,14 @@
 name: Dependabot auto-merge
 
-# Merges the patch and minor bumps of Dependabot after CI has passed.
+# Merges the patch and minor bumps of Dependabot 6 days after CI has passed.
 #
 # This repository is public, so read the security model before editing:
 #
 # - The workflow starts when CI finishes, so GitHub always runs the version of this
 #   file on master. A pull request cannot change what happens here, and GitHub keeps
 #   the key of the App away from the runs of a Dependabot pull request.
-# - No code from the pull request may run here. The job checks out nothing, reads the
-#   pull request through the API and hands every value to the shell through `env`.
+# - No code from the pull request may run here. The jobs check out nothing, read the
+#   pull request through the API and hand every value to the shell through `env`.
 # - Only the commit that CI has tested is merged, and only from a pull request that
 #   Dependabot opened from a branch of this repository and signed itself.
 # - Only a bump that Dependabot marks as a patch or a minor one is merged. These wait
@@ -20,9 +20,12 @@ name: Dependabot auto-merge
 #     - the Codecov action, because it gets a token on master, and the checks of a
 #       Dependabot pull request may skip it
 #     - release notes with a section that release-please would take for our own text
-# - dependabot.yml proposes only releases at least 14 days old, so a malicious
-#   release has time to be found and pulled. Security updates skip that wait, which
-#   is one more reason to leave them to a human.
+# - Two waits give a malicious release time to be found and pulled. dependabot.yml
+#   proposes only releases at least 14 days old, but that age comes from a date the
+#   upstream sets itself. GitHub measures the second wait: the wait timer of the
+#   environment dependabot-merge holds the merge back for 6 days (Settings,
+#   Environments). Keep it below the 7 days between two runs of Dependabot, because
+#   a changed pull request starts the wait again.
 #
 # The App egeek-tech-release makes the merge, because GitHub starts no workflow for a
 # merge made with the job's own token. This way the release workflow runs on master
@@ -39,9 +42,13 @@ on:
 
 permissions: {}
 
+env:
+  REPO: ${{ github.repository }}
+  HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+
 jobs:
-  automerge:
-    name: automerge
+  check:
+    name: check
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
@@ -49,12 +56,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      pull-requests: read # the token of the App makes the merge
-    env:
-      REPO: ${{ github.repository }}
-      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      actions: read # for the wait timer
+      pull-requests: read
+    outputs:
+      number: ${{ steps.bump.outputs.number }}
     steps:
-      - name: Check the bump
+      - &check-the-bump
+        name: Check the bump
         id: bump
         shell: bash
         env:
@@ -106,7 +114,29 @@ jobs:
             leave_for_a_human "it updates an action that runs next to the key of the App"
           fi
 
+          # GitHub would create a missing environment without a timer, and nothing would wait.
+          minutes=$(gh api "repos/$REPO/environments/dependabot-merge" \
+            --jq '[.protection_rules[] | select(.type == "wait_timer") | .wait_timer] | max // 0')
+          [ "$minutes" -gt 0 ] || leave_for_a_human "the environment dependabot-merge has no wait timer"
+
           echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "#$number may merge on its own." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  automerge:
+    name: automerge
+    needs: check
+    if: needs.check.outputs.number != ''
+    environment:
+      name: dependabot-merge # its wait timer holds this job back
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: # read only, the token of the App makes the merge
+      actions: read
+      pull-requests: read
+    steps:
+      # The same checks once more, because the pull request may have changed meanwhile.
+      - *check-the-bump
 
       - name: Get a token of the App
         id: app-token
