@@ -1,32 +1,35 @@
 name: Dependabot auto-merge
 
-# Merges the patch and minor bumps of Dependabot once the required checks pass.
+# Merges the patch and minor bumps of Dependabot after CI has passed.
 #
 # This repository is public, so read the security model before editing:
 #
-# - Only pull requests that Dependabot opened from a branch of this repository
-#   reach the job. A pull request from a fork gets a read-only token and no
-#   secrets, whatever it changes in this file.
-# - There is no `uses:` in this file, on purpose. A `pull_request` run takes the
-#   workflow from the pull request itself, so a bump of an action used here would
-#   run the new version with write access before any check or review.
-# - The job checks out nothing and needs no secret. Its token is valid only for
-#   this repository and only while the job runs.
-# - Only a bump that Dependabot marks as a patch or a minor one is merged. A major
-#   waits for a human, and so do a security update (it carries no such mark), a
-#   Docker image (no check builds it) and a pull request with someone else's commit.
-# - The branch ruleset gates the merge. Without a required check auto-merge would
-#   merge at once, so the job refuses to queue anything in that case.
+# - The workflow starts when CI finishes, so GitHub always runs the version of this
+#   file on master. A pull request cannot change what happens here, and GitHub keeps
+#   the key of the App away from the runs of a Dependabot pull request.
+# - No code from the pull request may run here. The job checks out nothing, reads the
+#   pull request through the API and hands every value to the shell through `env`.
+# - Only the commit that CI has tested is merged, and only from a pull request that
+#   Dependabot opened from a branch of this repository and signed itself.
+# - Only a bump that Dependabot marks as a patch or a minor one is merged. These wait
+#   for a human:
+#     - a major bump, and a security update, which carries no such mark
+#     - a Docker image, because no check builds it
+#     - an action used here or in the release workflow, because it runs next to the
+#       key of the App or can change what gets released
 # - dependabot.yml proposes only releases at least 14 days old, so a malicious
 #   release has time to be found and pulled. Security updates skip that wait, which
 #   is one more reason to leave them to a human.
 #
-# GitHub starts no workflow for a merge made with this token. That is fine here:
-# Dependabot updates only actions, as `ci` commits, and those cut no release.
+# The App egeek-tech-release makes the merge, because GitHub starts no workflow for a
+# merge made with the job's own token. This way the release workflow runs on master
+# right after the merge and opens or updates the Release PR.
 
 on:
-  pull_request:
-    types: [opened, reopened, synchronize]
+  workflow_run:
+    workflows: [Lint] # the name of lint.yml
+    types: [completed]
+    branches: ["dependabot/**"]
 
 permissions: {}
 
@@ -34,44 +37,40 @@ jobs:
   automerge:
     name: automerge
     if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: write # merge the pull request
-      pull-requests: write # turn on auto-merge
+      pull-requests: read # the token of the App makes the merge
+    env:
+      REPO: ${{ github.repository }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
-      - name: Queue a patch or minor bump
+      - name: Check the bump
+        id: bump
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          BASE: ${{ github.event.pull_request.base.ref }}
-          NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          QUEUED: ${{ github.event.pull_request.auto_merge.enabled_by.login == 'github-actions[bot]' }}
+          BASE: ${{ github.event.repository.default_branch }}
+          HEAD_REF: ${{ github.event.workflow_run.head_branch }}
         run: |
           leave_for_a_human() {
             echo "Left for a human: $1" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           }
 
-          # An earlier run queued this pull request and a push has changed it since, so
-          # take it out of the queue first: every failure below then leaves it out.
-          if [ "$QUEUED" = true ]; then
-            gh pr merge "$NUMBER" --repo "$REPO" --disable-auto
-          fi
-
           [[ "$HEAD_REF" != dependabot/docker* ]] || leave_for_a_human "no check builds a Docker image"
 
-          checks=$(gh api "repos/$REPO/rules/branches/$BASE" --jq '
-            [.[] | select(.type == "required_status_checks")
-                 | .parameters.required_status_checks[]] | length')
-          [ "$checks" -gt 0 ] || leave_for_a_human "$BASE requires no status check"
+          pulls=$(gh api --method GET "repos/$REPO/pulls" --raw-field state=open \
+            --raw-field base="$BASE" --raw-field head="${REPO%%/*}:$HEAD_REF")
+          number=$(jq --raw-output --arg head "$HEAD_SHA" '
+            .[] | select(.user.login == "dependabot[bot]" and .head.sha == $head) | .number
+            ' <<< "$pulls")
+          [ -n "$number" ] || leave_for_a_human "no open Dependabot pull request ends with the tested commit"
 
-          commits=$(gh api "repos/$REPO/pulls/$NUMBER/commits")
+          commits=$(gh api "repos/$REPO/pulls/$number/commits")
           jq --exit-status --arg head "$HEAD_SHA" '
             length > 0 and .[-1].sha == $head and
             all(.[]; .author.login == "dependabot[bot]" and .commit.verification.verified)
@@ -86,5 +85,37 @@ jobs:
             leave_for_a_human "not every update is marked as a patch or a minor one"
           fi
 
-          gh pr merge "$NUMBER" --repo "$REPO" --auto --squash --match-head-commit "$HEAD_SHA"
-          echo "Queued: merges when the required checks pass." | tee -a "$GITHUB_STEP_SUMMARY"
+          files=$(gh api --paginate "repos/$REPO/pulls/$number/files" --jq '.[].filename')
+          if grep -qE '^\.github/workflows/(release|dependabot-automerge)' <<< "$files"; then
+            leave_for_a_human "it updates an action that runs next to the key of the App"
+          fi
+
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      - name: Get a token of the App
+        id: app-token
+        if: steps.bump.outputs.number != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RELEASE_BOT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write # an action bump changes a workflow file
+
+      - name: Merge
+        if: steps.bump.outputs.number != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          NUMBER: ${{ steps.bump.outputs.number }}
+        run: |
+          # Right after another merge GitHub can refuse this one for a moment, so try again.
+          for pause in 15 30 0; do
+            if gh pr merge "$NUMBER" --repo "$REPO" --squash --match-head-commit "$HEAD_SHA"; then
+              echo "Merged #$NUMBER." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep "$pause"
+          done
+          exit 1
