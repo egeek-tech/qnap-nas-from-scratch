@@ -17,6 +17,9 @@ name: Dependabot auto-merge
 #     - a Docker image, because no check builds it
 #     - an action used here or in the release workflow, because it runs next to the
 #       key of the App or can change what gets released
+#     - the Codecov action, because it gets a token on master, and the checks of a
+#       Dependabot pull request may skip it
+#     - release notes with a section that release-please would take for our own text
 # - dependabot.yml proposes only releases at least 14 days old, so a malicious
 #   release has time to be found and pulled. Security updates skip that wait, which
 #   is one more reason to leave them to a human.
@@ -24,6 +27,9 @@ name: Dependabot auto-merge
 # The App egeek-tech-release makes the merge, because GitHub starts no workflow for a
 # merge made with the job's own token. This way the release workflow runs on master
 # right after the merge and opens or updates the Release PR.
+#
+# Other public repositories of egeek-tech use the same file. Only the name of the
+# watched workflow and the version of the token action differ.
 
 on:
   workflow_run:
@@ -65,15 +71,22 @@ jobs:
 
           pulls=$(gh api --method GET "repos/$REPO/pulls" --raw-field state=open \
             --raw-field base="$BASE" --raw-field head="${REPO%%/*}:$HEAD_REF")
-          number=$(jq --raw-output --arg head "$HEAD_SHA" '
-            .[] | select(.user.login == "dependabot[bot]" and .head.sha == $head) | .number
+          pull=$(jq --arg head "$HEAD_SHA" '
+            .[] | select(.user.login == "dependabot[bot]" and .head.sha == $head)
             ' <<< "$pulls")
-          [ -n "$number" ] || leave_for_a_human "no open Dependabot pull request ends with the tested commit"
+          [ -n "$pull" ] || leave_for_a_human "no open Dependabot pull request ends with the tested commit"
+          number=$(jq .number <<< "$pull")
 
+          # Dependabot copies the release notes of the dependency into the pull request.
+          jq --exit-status '.body | test("BEGIN_[A-Z]+_OVERRIDE") | not' <<< "$pull" > /dev/null ||
+            leave_for_a_human "its release notes would rewrite the Release PR"
+
+          # GitHub signs the commits of Dependabot with its own account, web-flow.
           commits=$(gh api "repos/$REPO/pulls/$number/commits")
           jq --exit-status --arg head "$HEAD_SHA" '
             length > 0 and .[-1].sha == $head and
-            all(.[]; .author.login == "dependabot[bot]" and .commit.verification.verified)
+            all(.[]; .author.login == "dependabot[bot]" and
+              .committer.login == "web-flow" and .commit.verification.verified)
             ' <<< "$commits" > /dev/null ||
             leave_for_a_human "a commit is not signed by Dependabot"
 
@@ -83,6 +96,9 @@ jobs:
           small=$(grep -cE '^  update-type: version-update:semver-(patch|minor)$' <<< "$metadata" || true)
           if [ "$all" -eq 0 ] || [ "$all" -ne "$small" ]; then
             leave_for_a_human "not every update is marked as a patch or a minor one"
+          fi
+          if grep -q '^- dependency-name: codecov/' <<< "$metadata"; then
+            leave_for_a_human "it updates the Codecov action, which gets a token on $BASE"
           fi
 
           files=$(gh api --paginate "repos/$REPO/pulls/$number/files" --jq '.[].filename')
