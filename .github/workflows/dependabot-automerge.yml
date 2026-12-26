@@ -1,0 +1,90 @@
+name: Dependabot auto-merge
+
+# Merges the patch and minor bumps of Dependabot once the required checks pass.
+#
+# This repository is public, so read the security model before editing:
+#
+# - Only pull requests that Dependabot opened from a branch of this repository
+#   reach the job. A pull request from a fork gets a read-only token and no
+#   secrets, whatever it changes in this file.
+# - There is no `uses:` in this file, on purpose. A `pull_request` run takes the
+#   workflow from the pull request itself, so a bump of an action used here would
+#   run the new version with write access before any check or review.
+# - The job checks out nothing and needs no secret. Its token is valid only for
+#   this repository and only while the job runs.
+# - Only a bump that Dependabot marks as a patch or a minor one is merged. A major
+#   waits for a human, and so do a security update (it carries no such mark), a
+#   Docker image (no check builds it) and a pull request with someone else's commit.
+# - The branch ruleset gates the merge. Without a required check auto-merge would
+#   merge at once, so the job refuses to queue anything in that case.
+# - dependabot.yml proposes only releases at least 14 days old, so a malicious
+#   release has time to be found and pulled. Security updates skip that wait, which
+#   is one more reason to leave them to a human.
+#
+# GitHub starts no workflow for a merge made with this token. That is fine here:
+# Dependabot updates only actions, as `ci` commits, and those cut no release.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+jobs:
+  automerge:
+    name: automerge
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # merge the pull request
+      pull-requests: write # turn on auto-merge
+    steps:
+      - name: Queue a patch or minor bump
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          QUEUED: ${{ github.event.pull_request.auto_merge.enabled_by.login == 'github-actions[bot]' }}
+        run: |
+          leave_for_a_human() {
+            echo "Left for a human: $1" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+
+          # An earlier run queued this pull request and a push has changed it since, so
+          # take it out of the queue first: every failure below then leaves it out.
+          if [ "$QUEUED" = true ]; then
+            gh pr merge "$NUMBER" --repo "$REPO" --disable-auto
+          fi
+
+          [[ "$HEAD_REF" != dependabot/docker* ]] || leave_for_a_human "no check builds a Docker image"
+
+          checks=$(gh api "repos/$REPO/rules/branches/$BASE" --jq '
+            [.[] | select(.type == "required_status_checks")
+                 | .parameters.required_status_checks[]] | length')
+          [ "$checks" -gt 0 ] || leave_for_a_human "$BASE requires no status check"
+
+          commits=$(gh api "repos/$REPO/pulls/$NUMBER/commits")
+          jq --exit-status --arg head "$HEAD_SHA" '
+            length > 0 and .[-1].sha == $head and
+            all(.[]; .author.login == "dependabot[bot]" and .commit.verification.verified)
+            ' <<< "$commits" > /dev/null ||
+            leave_for_a_human "a commit is not signed by Dependabot"
+
+          # The commit message lists every updated dependency with its update type.
+          metadata=$(jq --raw-output '.[].commit.message' <<< "$commits" | sed -n '/^---$/,/^\.\.\.$/p')
+          all=$(grep -c '^- dependency-name: ' <<< "$metadata" || true)
+          small=$(grep -cE '^  update-type: version-update:semver-(patch|minor)$' <<< "$metadata" || true)
+          if [ "$all" -eq 0 ] || [ "$all" -ne "$small" ]; then
+            leave_for_a_human "not every update is marked as a patch or a minor one"
+          fi
+
+          gh pr merge "$NUMBER" --repo "$REPO" --auto --squash --match-head-commit "$HEAD_SHA"
+          echo "Queued: merges when the required checks pass." | tee -a "$GITHUB_STEP_SUMMARY"
